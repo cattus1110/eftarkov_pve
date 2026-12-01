@@ -1,9 +1,11 @@
 'use strict';
 /**
- * 逃離塔科夫 PvE 兌換碼通知（eftarkov.com → Discord Webhook）
+ * 逃離塔科夫 PvE 兌換碼通知（eftarkov.com + X RSS → Discord Webhook）
  *
- * 流程：抓首頁 → 只解析「最新兌換碼」區塊 → 篩選 PvE 且未過期
+ * 流程：抓首頁「最新兌換碼」＋ 抓 X 帳號 RSS → 篩選 PvE 且未過期
  *      → 比對紀錄檔 → 一碼一則推送 → 清理並更新紀錄檔
+ *
+ * X 來源失敗只會警告，不影響網站來源；網站來源失敗仍會讓 Actions 顯示失敗。
  */
 
 const fs = require('node:fs');
@@ -34,6 +36,25 @@ const SEND_GAP_MS = 600; // 每則訊息間隔，Discord Webhook 約限 5 則 / 
 const FETCH_TIMEOUT_MS = 15000;
 const MAX_RETRIES = 3;
 
+// ── X (Twitter) RSS 設定 ──
+// 追蹤帳號
+const X_ACCOUNTS = ['nikgeneburn', 'tarkovarena', 'tarkov'];
+// RSS 網址模板（{user} 代表帳號），依序嘗試，第一個成功的採用。
+// 可用環境變數 X_RSS_TEMPLATES 覆寫（逗號分隔），例如自架的 Nitter / RSSHub。
+const X_RSS_TEMPLATES = (
+  process.env.X_RSS_TEMPLATES ||
+  [
+    'https://nitter.net/{user}/rss',
+    'https://nitter.privacydev.net/{user}/rss',
+    'https://nitter.poast.org/{user}/rss',
+  ].join(',')
+)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const X_MAX_AGE_DAYS = 3; // 只看最近幾天的貼文；需小於 KEEP_DAYS，避免舊碼被重複推送
+const X_TWEETS_PER_ACCOUNT = 10;
+
 // ═══════════════════════════ 預先編譯的正則 ═══════════════════════════
 // 放在模組層級只編譯一次，避免在迴圈裡重複建立
 
@@ -44,6 +65,16 @@ const VOTES_RE = /data-votes="(\d+)"/;
 const SMALL_RE = /<small>([\s\S]*?)<\/small>/;
 const VALID_CODE_RE = /^[A-Z0-9]{4,40}$/; // 擋掉誤判或改版後的怪字串
 const SEASON_RE = /[赛賽]季/; // 簡繁體都能認
+
+// X 貼文序號擷取
+const X_KEYWORD_RE = /promo|code|redeem|activate|giveaway|gift|兌換|序號|禮包/i;
+const X_LABELED_RE = /(?:[Cc][Oo][Dd][Ee]|CODE|序號|兌換碼)\s*[:：-]?\s*`?([A-Z0-9]{8,30})`?/g;
+const X_TOKEN_RE = /\b[A-Z0-9]{8,30}\b/g;
+const X_STOPWORDS = new Set([
+  'ESCAPEFROMTARKOV', 'BATTLESTATE', 'BATTLESTATEGAMES', 'TARKOVARENA', 'NIKGENEBURN',
+  'GIVEAWAY', 'PROMOCODE', 'EXCLUSIVE', 'WARNING', 'ANNOUNCEMENT',
+]);
+const X_PVP_HINT_RE = /PVP|賽季|season|arena/i;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -82,10 +113,10 @@ function saveCodes(known, originalRaw) {
 
 /**
  * 清理紀錄檔，避免無限變大。規則依序為：
- *   1. 時間戳無效（壞資料）→ 不在頁面上就刪；仍在頁面上則改記為現在
- *   2. 已從頁面消失、且超過 KEEP_DAYS 天 → 刪除
- *   3. 總筆數仍超過 MAX_ENTRIES → 從「已不在頁面上」的紀錄中，由最舊的開始刪
- * 目前仍在頁面上的序號絕對不會被刪，否則下次執行會被當成新碼重複推送。
+ *   1. 時間戳無效（壞資料）→ 不在來源上就刪；仍在來源上則改記為現在
+ *   2. 已從來源消失、且超過 KEEP_DAYS 天 → 刪除
+ *   3. 總筆數仍超過 MAX_ENTRIES → 從「已不在來源上」的紀錄中，由最舊的開始刪
+ * 目前仍在來源上的序號絕對不會被刪，否則下次執行會被當成新碼重複推送。
  * 直接修改傳入的 known，回傳被刪掉的筆數。
  */
 function pruneCodes(known, onPage, now) {
@@ -114,7 +145,7 @@ function pruneCodes(known, onPage, now) {
   return before - Object.keys(known).length;
 }
 
-// ═══════════════════════════ 抓取與解析 ═══════════════════════════
+// ═══════════════════════════ 來源 1：eftarkov.com 首頁 ═══════════════════════════
 
 /** 抓首頁 HTML，失敗時以遞增間隔重試（2 秒、4 秒） */
 async function fetchHtml() {
@@ -200,10 +231,131 @@ function parseCodes(html) {
     const desc = stripHtml(SMALL_RE.exec(info)?.[1] ?? '');
     const votes = Number(VOTES_RE.exec(chunk)?.[1] ?? 0);
 
-    items.push({ code, desc: desc || '無詳細說明', votes, mode: detectMode(desc) });
+    items.push({ code, desc: desc || '無詳細說明', votes, mode: detectMode(desc), source: 'site' });
   }
   return items;
 }
+
+// ═══════════════════════════ 來源 2：X 帳號 RSS ═══════════════════════════
+
+/** 移除網址、@提及、#標籤，避免誤認成序號 */
+function cleanTweetText(text) {
+  return text.replace(/https?:\/\/\S+/gi, ' ').replace(/[@#]\w+/g, ' ');
+}
+
+/** 從貼文文字找出序號候選；必須含關鍵字，且（有 Code: 標籤 或 同時含英文+數字） */
+function extractCodes(text) {
+  if (!X_KEYWORD_RE.test(text)) return [];
+  const t = cleanTweetText(text);
+  const found = new Set();
+
+  for (const m of t.matchAll(X_LABELED_RE)) found.add(m[1]);
+  for (const m of t.matchAll(X_TOKEN_RE)) {
+    if (/[0-9]/.test(m[0]) && /[A-Z]/.test(m[0])) found.add(m[0]);
+  }
+  return [...found].filter((c) => !X_STOPWORDS.has(c));
+}
+
+function detectTweetMode(text) {
+  const up = text.toUpperCase();
+  const pve = up.includes('PVE');
+  const pvp = up.includes('PVP') || X_PVP_HINT_RE.test(text);
+  if (pve && pvp) return 'both';
+  if (pve) return 'pve';
+  if (pvp) return 'pvp';
+  return 'unknown';
+}
+
+/** 還原 RSS 內容中的 CDATA / 標籤 / 實體 */
+function decodeRssText(s) {
+  return s
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+/** 解析 RSS，回傳 [{ text, time, url }]；略過轉推 */
+function parseRss(xml, user) {
+  const out = [];
+  for (const block of xml.split(/<item>/i).slice(1)) {
+    const title = /<title>([\s\S]*?)<\/title>/i.exec(block)?.[1] ?? '';
+    const desc = /<description>([\s\S]*?)<\/description>/i.exec(block)?.[1] ?? '';
+    const link = /<link>([\s\S]*?)<\/link>/i.exec(block)?.[1]?.trim() ?? '';
+    const pub = /<pubDate>([\s\S]*?)<\/pubDate>/i.exec(block)?.[1] ?? '';
+    if (/^RT by /i.test(decodeRssText(title))) continue;
+    const id = /status\/(\d+)/.exec(link)?.[1];
+    out.push({
+      text: decodeRssText(desc || title),
+      time: Date.parse(pub),
+      url: id ? `https://x.com/${user}/status/${id}` : `https://x.com/${user}`,
+    });
+  }
+  return out.slice(0, X_TWEETS_PER_ACCOUNT);
+}
+
+/** 依序嘗試各 RSS 模板，第一個成功的回傳 */
+async function fetchFeed(user) {
+  let lastErr;
+  for (const tpl of X_RSS_TEMPLATES) {
+    const url = tpl.replace('{user}', user);
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; EFTCodeBot/1.0)' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const xml = await res.text();
+      if (!/<rss|<feed/i.test(xml)) throw new Error('回傳內容不是 RSS');
+      return parseRss(xml, user);
+    } catch (e) {
+      lastErr = new Error(`${url} → ${e.message}`);
+    }
+  }
+  throw lastErr || new Error('沒有可用的 RSS 來源');
+}
+
+/** 抓所有追蹤帳號；單一帳號失敗不影響其他帳號，也不會丟出錯誤 */
+async function fetchXItems() {
+  const cutoff = Date.now() - X_MAX_AGE_DAYS * DAY_MS;
+  const perUser = await Promise.all(
+    X_ACCOUNTS.map(async (user) => {
+      try {
+        const tweets = await fetchFeed(user);
+        const items = [];
+        for (const tw of tweets) {
+          if (Number.isFinite(tw.time) && tw.time < cutoff) continue;
+          const mode = detectTweetMode(tw.text);
+          const preview = cleanTweetText(tw.text).replace(/\s+/g, ' ').trim().slice(0, 600);
+          for (const code of extractCodes(tw.text)) {
+            items.push({
+              code,
+              desc: `${preview}\n\n來源：[@${user}](${tw.url})`,
+              votes: 0,
+              mode,
+              source: `x:${user}`,
+            });
+          }
+        }
+        console.log(`🐦 @${user}：${tweets.length} 則貼文，找到 ${items.length} 組候選序號。`);
+        return items;
+      } catch (e) {
+        console.warn(`⚠️ 讀取 @${user} 失敗: ${e.message}`);
+        return [];
+      }
+    }),
+  );
+  return perUser.flat();
+}
+
+// ═══════════════════════════ 篩選 ═══════════════════════════
 
 /** 篩選條件：非 PvP 專用、模式設定允許、過期票數未達門檻 */
 function isWanted(item) {
@@ -221,7 +373,12 @@ function isWanted(item) {
  * - 網路錯誤：遞增間隔重試
  * - 其他 HTTP 錯誤（如 404 webhook 已被刪除）：重試沒有意義，直接放棄
  */
-async function sendWebhookAlert(code, desc) {
+async function sendWebhookAlert(item) {
+  const { code, desc, source } = item;
+  const sourceLine = source.startsWith('x:')
+    ? `資料來源：X 官方／相關帳號 (@${source.slice(2)})`
+    : '資料來源：逃離塔科夫中文 Wiki (`eftarkov.com`)';
+
   const payload = {
     username: '塔科夫 PvE 序號情報員',
     avatar_url: 'https://www.eftarkov.com/favicon.ico',
@@ -230,8 +387,7 @@ async function sendWebhookAlert(code, desc) {
     embeds: [
       {
         title: '🛡️ 發現《逃離塔科夫》PvE 可用兌換序號！',
-        description:
-          '資料來源：逃離塔科夫中文 Wiki (`eftarkov.com`)\n請開啟 BSG 啟動器，點擊右上角 **Activate Code** 貼上兌換。',
+        description: `${sourceLine}\n請開啟 BSG 啟動器，點擊右上角 **Activate Code** 貼上兌換。`,
         color: 3050327,
         fields: [
           {
@@ -296,10 +452,20 @@ async function main() {
   console.log('🔍 開始執行輕量化 PvE 序號檢查...');
   const { known, existed, raw } = loadCodes();
 
-  // 1. 抓取並解析頁面（失敗或改版會丟出錯誤，讓 Actions 顯示失敗而不是默默通過）
-  const pageItems = parseCodes(await fetchHtml());
+  // 1. 同時抓網站與 X（網站失敗或改版會丟出錯誤，讓 Actions 顯示失敗；X 失敗只警告）
+  const [html, xItems] = await Promise.all([fetchHtml(), fetchXItems()]);
+  const siteItems = parseCodes(html);
+
+  // 網站優先：同一個序號兩邊都有時，保留網站版（含社群過期票數）
+  const siteCodes = new Set(siteItems.map((i) => i.code));
+  const xSeen = new Set();
+  const xUnique = xItems.filter((i) => !siteCodes.has(i.code) && !xSeen.has(i.code) && xSeen.add(i.code));
+  const pageItems = [...siteItems, ...xUnique];
+
   const wanted = pageItems.filter(isWanted);
-  console.log(`📋 頁面共 ${pageItems.length} 組，符合 PvE 條件 ${wanted.length} 組。`);
+  console.log(
+    `📋 網站 ${siteItems.length} 組、X ${xUnique.length} 組，符合 PvE 條件共 ${wanted.length} 組。`,
+  );
 
   // 2. 找出沒通知過的新序號（物件屬性查詢為 O(1)）
   const now = Date.now();
@@ -308,14 +474,14 @@ async function main() {
   if (fresh.length === 0) {
     console.log('💤 目前沒有發現新的 PvE 序號。');
   } else if (!existed && SILENT_FIRST_RUN) {
-    // 首次執行：只記錄目前頁面上的序號當基準，不推送
+    // 首次執行：只記錄目前來源上的序號當基準，不推送
     console.log(`🧱 首次執行：僅建立基準 (${fresh.length} 組)，不發送通知。`);
     for (const i of fresh) known[i.code] = now;
   } else {
     // 3. 一碼一則依序推送（Discord 有限流，不適合並行）；只記錄成功的，失敗的下次再試
     let failed = 0;
     for (let i = 0; i < fresh.length; i++) {
-      if (await sendWebhookAlert(fresh[i].code, fresh[i].desc)) known[fresh[i].code] = now;
+      if (await sendWebhookAlert(fresh[i])) known[fresh[i].code] = now;
       else failed++;
       if (i < fresh.length - 1) await sleep(SEND_GAP_MS);
     }
@@ -341,4 +507,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseCodes, detectMode, isWanted, stripHtml, pruneCodes };
+module.exports = { parseCodes, detectMode, isWanted, stripHtml, pruneCodes, extractCodes, parseRss };
