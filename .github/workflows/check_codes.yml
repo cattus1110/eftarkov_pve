@@ -3,7 +3,7 @@ name: Tarkov PvE Code Notifier
 
 on:
   schedule:
-    - cron: '0 */4 * * *' # 每 4 小時一次（UTC）
+    - cron: '0 */1 * * *' # 每 4 小時一次（UTC）
   workflow_dispatch: # 允許在 Actions 頁面手動觸發
 
 # 需要寫入權限，才能把紀錄檔 commit 回 repo
